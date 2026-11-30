@@ -1,0 +1,129 @@
+name: Build DocuNova for Android
+
+# Сборка запускается при каждой загрузке файлов в репозиторий и вручную (Actions → Run workflow).
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# Повторные загрузки подряд не собираются параллельно: более ранняя сборка отменяется
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  VERSION_PREFIX: "2.0"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Нужны только два файла: архив проекта (любое имя .zip) и этот build.yml.
+      # Из всех архивов в репозитории берётся самый свежий, в котором есть проект Android, —
+      # другие архивы (например, прошлая версия для Windows) не мешают.
+      - name: Find and unpack project archive
+        shell: bash
+        run: |
+          set -e
+          best=""; best_time=0
+          while IFS= read -r -d '' z; do
+            if unzip -Z1 "$z" 2>/dev/null | grep -qE '(^|/)app/build\.gradle\.kts$'; then
+              t=$(git log -1 --format=%ct -- "$z" 2>/dev/null || echo 0)
+              [ -z "$t" ] && t=0
+              echo "Найден архив проекта: $z (коммит $t)"
+              if [ "$t" -ge "$best_time" ]; then best="$z"; best_time="$t"; fi
+            else
+              echo "Пропущен (не проект Android): $z"
+            fi
+          done < <(find . -type f -iname '*.zip' -not -path './.git/*' -not -path './_unzipped/*' -print0)
+
+          proj=""
+          if [ -n "$best" ]; then
+            echo "Распаковка $best"
+            rm -rf _unzipped
+            unzip -q -o "$best" -d _unzipped
+            settings=$(find _unzipped -name settings.gradle.kts -not -path '*/build/*' | head -n 1)
+            proj=$(dirname "$settings")
+          elif [ -f "app/build.gradle.kts" ]; then
+            proj="."   # исходники загружены без архива
+          else
+            echo "::error::Не найден архив с проектом DocuNova для Android. Загрузите в репозиторий DocuNova-Android.zip."
+            exit 1
+          fi
+          echo "PROJECT_DIR=$proj" >> "$GITHUB_ENV"
+          echo "Проект: $proj"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      # Свой ключ подписи (необязательно): секреты DOCUNOVA_KEYSTORE_BASE64, DOCUNOVA_KEYSTORE_PASSWORD,
+      # DOCUNOVA_KEY_ALIAS, DOCUNOVA_KEY_PASSWORD. Без них используется ключ из архива проекта.
+      - name: Signing key from secrets
+        shell: bash
+        env:
+          KS_B64: ${{ secrets.DOCUNOVA_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.DOCUNOVA_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.DOCUNOVA_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.DOCUNOVA_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "DOCUNOVA_KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "DOCUNOVA_KEYSTORE_PASSWORD=$KS_PASS" >> "$GITHUB_ENV"
+            echo "DOCUNOVA_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "DOCUNOVA_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
+            echo "Используется ключ подписи из секретов репозитория"
+          else
+            echo "Используется ключ подписи из архива проекта"
+          fi
+
+      - name: Build APK
+        shell: bash
+        run: gradle -p "$PROJECT_DIR" assembleRelease --no-daemon --stacktrace
+
+      - name: Collect APK
+        id: apk
+        shell: bash
+        run: |
+          ver="${VERSION_PREFIX}.${GITHUB_RUN_NUMBER}"
+          mkdir -p out
+          apk=$(find "$PROJECT_DIR/app/build/outputs/apk/release" -name '*.apk' | head -n 1)
+          if [ -z "$apk" ]; then echo "::error::APK не найден"; exit 1; fi
+          cp "$apk" "out/DocuNova-$ver.apk"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          ls -la out
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DocuNova-${{ steps.apk.outputs.version }}
+          path: out/*.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.apk.outputs.version }}
+          name: DocuNova для Android ${{ steps.apk.outputs.version }}
+          body: |
+            Установочный файл DocuNova для Android 7.0 и новее: скачайте `DocuNova-${{ steps.apk.outputs.version }}.apk` на телефон и откройте его.
+            При первой установке Android попросит разрешить установку из этого источника.
+          files: out/*.apk
+          
