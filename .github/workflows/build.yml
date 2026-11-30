@@ -66,8 +66,24 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      # Android SDK уже установлен на серверах GitHub — используем его (без сторонних действий).
+      # Недостающие компоненты доставляются штатным sdkmanager; если не выйдет — их скачает сам Gradle.
+      - name: Prepare Android SDK
+        shell: bash
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK" ]; then echo "::error::Android SDK не найден на сервере сборки ($SDK)"; exit 1; fi
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "Android SDK: $SDK"
+          ls "$SDK/platforms" 2>/dev/null || true
+          SM=$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -n 1)
+          if [ -n "$SM" ]; then
+            (yes | "$SM" --licenses > /dev/null 2>&1) || true
+            if [ ! -d "$SDK/platforms/android-35" ]; then
+              timeout 600 "$SM" --install "platforms;android-35" > /dev/null 2>&1 || echo "::warning::platforms;android-35 будет скачан Gradle"
+            fi
+          fi
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
